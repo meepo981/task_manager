@@ -1,0 +1,14 @@
+# Secrets
+token.txt
+.env
+
+# Database
+tasks.db
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Virtual environment
+.venv/
+venv/

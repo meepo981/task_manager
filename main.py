@@ -272,10 +272,6 @@ def get_main_keyboard():
 def get_day_selection_keyboard():
     kb = [
         [
-            types.KeyboardButton(text="Сегодня"),
-            types.KeyboardButton(text="Завтра")
-        ],
-        [
             types.KeyboardButton(text="Понедельник"),
             types.KeyboardButton(text="Вторник")
         ],
@@ -956,7 +952,7 @@ async def process_user_action(message: types.Message):
         selected_day = resolve_requested_day(text)
         if not selected_day:
             await message.answer(
-                "Выбери: Сегодня, Завтра или любой день недели",
+                "Выбери любой день недели",
                 reply_markup=get_day_selection_keyboard()
             )
             return

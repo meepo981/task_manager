@@ -5,6 +5,11 @@ token.txt
 # Database
 tasks.db
 
+
+#gifs
+gifs/
+
+
 # Python cache
 __pycache__/
 *.pyc

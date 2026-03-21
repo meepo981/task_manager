@@ -212,6 +212,38 @@ def get_today_weekday():
     return WEEK_DAYS[get_today().weekday()]
 
 
+def get_weekday_info(day_key: str):
+    for current_day_key, day_name in WEEK_DAYS:
+        if current_day_key == day_key:
+            return current_day_key, day_name
+    return None
+
+
+def resolve_requested_day(value: str):
+    normalized_value = value.strip().lower()
+
+    if normalized_value == "сегодня":
+        return get_today_weekday()
+
+    if normalized_value == "завтра":
+        tomorrow = get_today() + timedelta(days=1)
+        return WEEK_DAYS[tomorrow.weekday()]
+
+    day_key = parse_weekday(value)
+    if not day_key:
+        return None
+
+    return get_weekday_info(day_key)
+
+
+def is_past_start_time_for_today(day_key: str, start_time: str):
+    today_key, _ = get_today_weekday()
+    if day_key != today_key:
+        return False
+
+    return start_time <= get_now().strftime("%H:%M")
+
+
 def get_main_keyboard():
     kb = [
         [
@@ -234,6 +266,38 @@ def get_main_keyboard():
         keyboard=kb,
         resize_keyboard=True,
         input_field_placeholder="Выбери действие"
+    )
+
+
+def get_day_selection_keyboard():
+    kb = [
+        [
+            types.KeyboardButton(text="Сегодня"),
+            types.KeyboardButton(text="Завтра")
+        ],
+        [
+            types.KeyboardButton(text="Понедельник"),
+            types.KeyboardButton(text="Вторник")
+        ],
+        [
+            types.KeyboardButton(text="Среда"),
+            types.KeyboardButton(text="Четверг")
+        ],
+        [
+            types.KeyboardButton(text="Пятница"),
+            types.KeyboardButton(text="Суббота")
+        ],
+        [
+            types.KeyboardButton(text="Воскресенье")
+        ],
+        [
+            types.KeyboardButton(text="Назад")
+        ]
+    ]
+    return types.ReplyKeyboardMarkup(
+        keyboard=kb,
+        resize_keyboard=True,
+        input_field_placeholder="Выбери день для задачи"
     )
 
 
@@ -823,12 +887,10 @@ async def delete_goal_button(message: types.Message):
 @dp.message(lambda message: message.text in {"Добавить задание", "Добавить"})
 async def add_task_button(message: types.Message):
     clear_user_action(message.from_user.id)
-    day_key, day_name = get_today_weekday()
-    day_short = WEEK_DAY_SHORT[day_key]
-    set_user_action(message.from_user.id, "add_today_task")
+    set_user_action(message.from_user.id, "select_day_for_add_task")
     await message.answer(
-         f"<b><i>Напиши задачу на сегодня в формате\n09:00-11:00 Сделать дз\n\n</i></b>{day_short}. {day_name}",
-         parse_mode = ParseMode.HTML
+         "Выбери день, на который добавить задачу",
+         reply_markup=get_day_selection_keyboard()
     )
 
 
@@ -890,7 +952,35 @@ async def process_user_action(message: types.Message):
         await send_goals_menu(message, f"🎯 Цель на год сохранена:\n{text}")
         return
 
-    if action == "add_today_task":
+    if action == "select_day_for_add_task":
+        selected_day = resolve_requested_day(text)
+        if not selected_day:
+            await message.answer(
+                "Выбери: Сегодня, Завтра или любой день недели",
+                reply_markup=get_day_selection_keyboard()
+            )
+            return
+
+        selected_day_key, selected_day_name = selected_day
+        selected_day_short = WEEK_DAY_SHORT[selected_day_key]
+        set_user_action(message.from_user.id, f"add_task_for_day:{selected_day_key}")
+
+        prompt_lines = [
+            "Напиши задачу в формате:",
+            "09:00-11:00 Сделать дз",
+            "",
+            f"{selected_day_short}. {selected_day_name}",
+        ]
+        if selected_day_key == day_key:
+            prompt_lines.extend([
+                "",
+                "Для сегодняшнего дня нельзя указать уже прошедшее время начала.",
+            ])
+
+        await message.answer("\n".join(prompt_lines), reply_markup=get_main_keyboard())
+        return
+
+    if action.startswith("add_task_for_day:"):
         if not text:
             await message.answer("Напиши задачу в формате 09:00-11:00 Сделать дз")
             return
@@ -903,16 +993,36 @@ async def process_user_action(message: types.Message):
             return
 
         start_time, end_time, title = task_data
+        selected_day_key = action.split(":", 1)[1]
+        selected_day_info = get_weekday_info(selected_day_key)
+        if not selected_day_info:
+            clear_user_action(message.from_user.id)
+            await message.answer("Не удалось определить день задачи", reply_markup=get_main_keyboard())
+            return
+
+        _, selected_day_name = selected_day_info
+
+        if is_past_start_time_for_today(selected_day_key, start_time):
+            await message.answer(
+                "Нельзя добавить задачу на сегодня на уже прошедшее время.\n"
+                "Укажи время позже текущего."
+            )
+            return
+
         await add_week_task_for_day(
             message.from_user.id,
-            day_key,
+            selected_day_key,
             title,
             start_time,
             end_time,
         )
         clear_user_action(message.from_user.id)
-        await message.answer("✅ Задача на сегодня добавлена")
-        await send_today_tasks_list(message)
+        if selected_day_key == day_key:
+            await message.answer("✅ Задача на сегодня добавлена")
+            await send_today_tasks_list(message)
+        else:
+            await message.answer(f"✅ Задача на {selected_day_name.lower()} добавлена")
+            await send_week_tasks_list(message)
         return
 
     try:

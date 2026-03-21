@@ -4,11 +4,7 @@ token.txt
 
 # Database
 tasks.db
-
-
-#gifs
-gifs/
-
+data/
 
 # Python cache
 __pycache__/

@@ -1,25 +1,65 @@
 import asyncio
+import logging
+import os
+import random
+import re
 import sqlite3
 from contextlib import suppress
 from datetime import date, datetime, timedelta
-import re
-from aiogram import Bot,Dispatcher,types,html
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from aiogram import Bot,Dispatcher,types,html,F
 from aiogram.filters import Command 
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.enums import ParseMode
-import logging
-import random 
 from aiogram.types import FSInputFile
 
 
 
 logging.basicConfig(level=logging.INFO)# логирование 
 
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", BASE_DIR / "data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+TOKEN_FILE_PATH = BASE_DIR / "token.txt"
+DB_PATH = DATA_DIR / "tasks.db"
+APP_TIMEZONE_NAME = os.getenv("APP_TIMEZONE", "Europe/Moscow")
 
-with open("token.txt","r") as f:
-    TOKEN = f.read().strip()
 
-conn = sqlite3.connect("tasks.db")
+def load_timezone():
+    try:
+        return ZoneInfo(APP_TIMEZONE_NAME)
+    except ZoneInfoNotFoundError:
+        logging.warning("Таймзона %s не найдена, использую UTC", APP_TIMEZONE_NAME)
+        return ZoneInfo("UTC")
+
+
+def get_now():
+    return datetime.now(APP_TIMEZONE)
+
+
+def get_today():
+    return get_now().date()
+
+
+def load_token():
+    token = os.getenv("TOKEN")
+    if token:
+        return token.strip()
+
+    if TOKEN_FILE_PATH.exists():
+        return TOKEN_FILE_PATH.read_text(encoding="utf-8").strip()
+
+    raise RuntimeError(
+        "Не найден TOKEN в переменных окружения и отсутствует token.txt"
+    )
+
+
+APP_TIMEZONE = load_timezone()
+TOKEN = load_token()
+
+conn = sqlite3.connect(DB_PATH)
 cursor = conn.cursor()
 
 cursor.execute("""
@@ -40,6 +80,7 @@ CREATE TABLE IF NOT EXISTS goals (
     user_id INTEGER,
     period TEXT,
     title TEXT,
+    status INTEGER DEFAULT 0,
     created_at TEXT,
     UNIQUE(user_id, period)
 )
@@ -71,7 +112,17 @@ def ensure_tasks_time_columns():
     conn.commit()
 
 
+def ensure_goals_status_column():
+    cursor.execute("PRAGMA table_info(goals)")
+    columns = {column[1] for column in cursor.fetchall()}
+
+    if "status" not in columns:
+        cursor.execute("ALTER TABLE goals ADD COLUMN status INTEGER DEFAULT 0")
+        conn.commit()
+
+
 ensure_tasks_time_columns()
+ensure_goals_status_column()
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -124,9 +175,27 @@ WEEKDAY_ALIASES = {
     "sunday": "sunday",
 }
 
+GOAL_PERIOD_NAMES = {
+    "month": "Месяц",
+    "year": "Год",
+}
+
+GOAL_PERIOD_TEXT = {
+    "month": "месяц",
+    "year": "год",
+}
+
+GOAL_PERIOD_ALIASES = {
+    "месяц": "month",
+    "мес": "month",
+    "month": "month",
+    "год": "year",
+    "year": "year",
+}
+
 
 def get_week_dates():
-    today = date.today()
+    today = get_today()
     monday = today - timedelta(days=today.weekday())
     return [monday + timedelta(days=offset) for offset in range(7)]
 
@@ -135,8 +204,12 @@ def parse_weekday(value: str):
     return WEEKDAY_ALIASES.get(value.strip().lower())
 
 
+def parse_goal_period(value: str):
+    return GOAL_PERIOD_ALIASES.get(value.strip().lower())
+
+
 def get_today_weekday():
-    return WEEK_DAYS[date.today().weekday()]
+    return WEEK_DAYS[get_today().weekday()]
 
 
 def get_main_keyboard():
@@ -171,12 +244,20 @@ def get_goal_keyboard():
             types.KeyboardButton(text="Год")
         ],
         [
+            types.KeyboardButton(text="Сделана"),
+            types.KeyboardButton(text="Не сделана")
+        ],
+        [
+            types.KeyboardButton(text="Удалить цель")
+        ],
+        [
             types.KeyboardButton(text="Назад")
         ]
     ]
     return types.ReplyKeyboardMarkup(
         keyboard=kb,
-        resize_keyboard=True
+        resize_keyboard=True,
+        input_field_placeholder="Выбери действие для цели"
     )
 
 
@@ -230,19 +311,24 @@ def format_task_text(
     return f"  • {task_number}. {title} {status_icon}"
 
 GIFS = [
-    "gifs/start_1.gif",
-    "gifs/start_2.gif",
-    "gifs/start_3.gif",
-    "gifs/start_4.gif",
-    "gifs/start_5.gif",
+    BASE_DIR / "gifs" / "start_1.gif",
+    BASE_DIR / "gifs" / "start_2.gif",
+    BASE_DIR / "gifs" / "start_3.gif",
+    BASE_DIR / "gifs" / "start_4.gif",
+    BASE_DIR / "gifs" / "start_5.gif",
 ]
+AVAILABLE_GIFS = [gif_path for gif_path in GIFS if gif_path.exists()]
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
-    gif_path = random.choice(GIFS)
-    animation = FSInputFile(gif_path)
+    if AVAILABLE_GIFS:
+        gif_path = random.choice(AVAILABLE_GIFS)
+        animation = FSInputFile(str(gif_path))
+        try:
+            await message.answer_animation(animation)
+        except (TelegramBadRequest, TelegramRetryAfter, FileNotFoundError) as ex:
+            logging.warning("Не удалось отправить стартовую gif: %s", ex)
 
-    await message.answer_animation(animation)
     clear_user_action(message.from_user.id)
     await message.answer(
         f"Hello, {html.bold(html.quote(message.from_user.full_name))}",
@@ -310,20 +396,48 @@ async def safe_delete_message(bot: Bot, chat_id: int, message_id: int):
 async def save_goal(user_id: int, period: str, title: str):
     cursor.execute(
         """
-        INSERT INTO goals (user_id, period, title, created_at)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO goals (user_id, period, title, status, created_at)
+        VALUES (?, ?, ?, 0, ?)
         ON CONFLICT(user_id, period) DO UPDATE SET
             title=excluded.title,
+            status=0,
             created_at=excluded.created_at
         """,
-        (user_id, period, title, date.today().isoformat())
+        (user_id, period, title, get_today().isoformat())
     )
     conn.commit()
 
 
+async def update_goal_status(user_id: int, period: str, status: int):
+    cursor.execute(
+        "UPDATE goals SET status=? WHERE user_id=? AND period=?",
+        (status, user_id, period)
+    )
+    conn.commit()
+    return cursor.rowcount
+
+
+async def delete_goal(user_id: int, period: str):
+    cursor.execute(
+        "DELETE FROM goals WHERE user_id=? AND period=?",
+        (user_id, period)
+    )
+    conn.commit()
+    return cursor.rowcount
+
+
 async def get_goals_text(user_id: int):
     cursor.execute(
-        "SELECT period, title FROM goals WHERE user_id=? ORDER BY period",
+        """
+        SELECT period, title, COALESCE(status, 0)
+        FROM goals
+        WHERE user_id=?
+        ORDER BY CASE period
+            WHEN 'month' THEN 1
+            WHEN 'year' THEN 2
+            ELSE 3
+        END
+        """,
         (user_id,)
     )
     goals = cursor.fetchall()
@@ -331,15 +445,77 @@ async def get_goals_text(user_id: int):
     if not goals:
         return "Цели пока не добавлены."
 
-    period_names = {
-        "month": "Месяц",
-        "year": "Год",
-    }
     lines = ["Твои цели:"]
-    for period, title in goals:
-        lines.append(f"{period_names.get(period, period)}: {title}")
+    for period, title, status in goals:
+        status_icon = "✅" if status else "❌"
+        lines.append(f"{GOAL_PERIOD_NAMES.get(period, period)}: {title} {status_icon}")
 
     return "\n".join(lines)
+
+
+async def send_goals_menu(message: types.Message, header_text: str | None = None):
+    clear_user_action(message.from_user.id)
+    goals_text = await get_goals_text(message.from_user.id)
+
+    lines = []
+    if header_text:
+        lines.extend([header_text, ""])
+
+    lines.extend([
+        goals_text,
+        "",
+        "Месяц/Год — добавить или обновить цель",
+        "Сделана/Не сделана — поменять статус",
+        "Удалить цель — убрать цель",
+    ])
+
+    await message.answer(
+        "\n".join(lines).strip(),
+        reply_markup=get_goal_keyboard()
+    )
+
+
+async def apply_goal_period_action(message: types.Message, period: str):
+    action = USER_ACTIONS.get(message.from_user.id)
+    period_text = GOAL_PERIOD_TEXT[period]
+
+    if action == "goal_done_select_period":
+        updated_rows = await update_goal_status(message.from_user.id, period, 1)
+        if updated_rows == 0:
+            await message.answer(
+                f"Цель на {period_text} не найдена",
+                reply_markup=get_goal_keyboard()
+            )
+            return True
+
+        await send_goals_menu(message, f"✅ Цель на {period_text} отмечена выполненной")
+        return True
+
+    if action == "goal_not_done_select_period":
+        updated_rows = await update_goal_status(message.from_user.id, period, 0)
+        if updated_rows == 0:
+            await message.answer(
+                f"Цель на {period_text} не найдена",
+                reply_markup=get_goal_keyboard()
+            )
+            return True
+
+        await send_goals_menu(message, f"❌ Цель на {period_text} отмечена как не выполненная")
+        return True
+
+    if action == "goal_delete_select_period":
+        deleted_rows = await delete_goal(message.from_user.id, period)
+        if deleted_rows == 0:
+            await message.answer(
+                f"Цель на {period_text} не найдена",
+                reply_markup=get_goal_keyboard()
+            )
+            return True
+
+        await send_goals_menu(message, f"🗑 Цель на {period_text} удалена")
+        return True
+
+    return False
 
 
 def get_today_tasks(user_id: int):
@@ -376,7 +552,7 @@ def get_today_task_number(user_id: int, task_id: int):
 
 
 def build_today_tasks_text(user_id: int):
-    today = date.today()
+    today = get_today()
     day_key, day_name, week_tasks = get_today_tasks(user_id)
     day_short = WEEK_DAY_SHORT[day_key]
     day_date = today.strftime("%d.%m.%Y")
@@ -406,7 +582,7 @@ def try_mark_notification_sent(user_id: int, notify_key: str):
         INSERT OR IGNORE INTO notification_logs (user_id, notify_key, created_at)
         VALUES (?, ?, ?)
         """,
-        (user_id, notify_key, datetime.now().isoformat())
+        (user_id, notify_key, get_now().isoformat())
     )
     conn.commit()
     return cursor.rowcount > 0
@@ -421,7 +597,7 @@ async def send_message_safe(chat_id: int, text: str):
 
 async def send_morning_today_tasks():
     today_key, _, = get_today_weekday()
-    today_str = date.today().isoformat()
+    today_str = get_today().isoformat()
 
     cursor.execute(
         "SELECT DISTINCT user_id FROM tasks WHERE type=?",
@@ -439,9 +615,9 @@ async def send_morning_today_tasks():
 
 
 async def send_task_time_notifications():
-    now = datetime.now().strftime("%H:%M")
+    now = get_now().strftime("%H:%M")
     today_key, _ = get_today_weekday()
-    today_str = date.today().isoformat()
+    today_str = get_today().isoformat()
 
     cursor.execute(
         """
@@ -494,7 +670,7 @@ async def send_task_time_notifications():
 async def notification_scheduler():
     while True:
         try:
-            now = datetime.now()
+            now = get_now()
 
             if now.hour == MORNING_NOTIFICATION_HOUR and now.minute == 0:
                 await send_morning_today_tasks()
@@ -532,7 +708,7 @@ async def send_week_tasks_list(message: types.Message):
 
     week_dates = get_week_dates()
     today_key, today_name = get_today_weekday()
-    today_index = date.today().weekday()
+    today_index = get_today().weekday()
     today_date = week_dates[today_index].strftime("%d.%m.%Y")
     lines = [
         "Задания на неделю:",
@@ -577,13 +753,7 @@ async def week_tasks_button(message: types.Message):
 
 @dp.message(lambda message: message.text == "Цель")
 async def goal_button(message: types.Message):
-    clear_user_action(message.from_user.id)
-    set_user_action(message.from_user.id, "choose_goal_type")
-    goals_text = await get_goals_text(message.from_user.id)
-    await message.answer(
-        f"{goals_text}\n\nВыбери, какую цель хочешь задать:",
-        reply_markup=get_goal_keyboard()
-    )
+    await send_goals_menu(message)
 
 
 @dp.message(lambda message: message.text == "Назад")
@@ -594,21 +764,59 @@ async def back_button(message: types.Message):
 
 @dp.message(lambda message: message.text == "Месяц")
 async def goal_month_button(message: types.Message):
+    handled = await apply_goal_period_action(message, "month")
+    if handled:
+        return
+
     clear_user_action(message.from_user.id)
     set_user_action(message.from_user.id, "add_goal_month")
     await message.answer(
         "Напиши цель на месяц",
-        reply_markup=get_main_keyboard()
+        reply_markup=get_goal_keyboard()
     )
 
 
 @dp.message(lambda message: message.text == "Год")
 async def goal_year_button(message: types.Message):
+    handled = await apply_goal_period_action(message, "year")
+    if handled:
+        return
+
     clear_user_action(message.from_user.id)
     set_user_action(message.from_user.id, "add_goal_year")
     await message.answer(
         "Напиши цель на год",
-        reply_markup=get_main_keyboard()
+        reply_markup=get_goal_keyboard()
+    )
+
+
+@dp.message(lambda message: message.text == "Сделана")
+async def goal_done_status_button(message: types.Message):
+    clear_user_action(message.from_user.id)
+    set_user_action(message.from_user.id, "goal_done_select_period")
+    await message.answer(
+        "Выбери период цели: Месяц или Год",
+        reply_markup=get_goal_keyboard()
+    )
+
+
+@dp.message(lambda message: message.text == "Не сделана")
+async def goal_not_done_status_button(message: types.Message):
+    clear_user_action(message.from_user.id)
+    set_user_action(message.from_user.id, "goal_not_done_select_period")
+    await message.answer(
+        "Выбери период цели: Месяц или Год",
+        reply_markup=get_goal_keyboard()
+    )
+
+
+@dp.message(lambda message: message.text == "Удалить цель")
+async def delete_goal_button(message: types.Message):
+    clear_user_action(message.from_user.id)
+    set_user_action(message.from_user.id, "goal_delete_select_period")
+    await message.answer(
+        "Выбери период цели: Месяц или Год",
+        reply_markup=get_goal_keyboard()
     )
 
 
@@ -619,7 +827,8 @@ async def add_task_button(message: types.Message):
     day_short = WEEK_DAY_SHORT[day_key]
     set_user_action(message.from_user.id, "add_today_task")
     await message.answer(
-        f"Напиши задачу на сегодня в формате\n09:00-11:00 Сделать дз\n\n{day_short}. {day_name}"
+         f"<b><i>Напиши задачу на сегодня в формате\n09:00-11:00 Сделать дз\n\n</i></b>{day_short}. {day_name}",
+         parse_mode = ParseMode.HTML
     )
 
 
@@ -647,17 +856,29 @@ async def process_user_action(message: types.Message):
     day_key, _ = get_today_weekday()
     text = message.text.strip()
 
+    if action in {
+        "goal_done_select_period",
+        "goal_not_done_select_period",
+        "goal_delete_select_period",
+    }:
+        period = parse_goal_period(text)
+        if not period:
+            await message.answer(
+                "Напиши или выбери: Месяц / Год",
+                reply_markup=get_goal_keyboard()
+            )
+            return
+
+        await apply_goal_period_action(message, period)
+        return
+
     if action == "add_goal_month":
         if not text:
             await message.answer("Напиши цель на месяц")
             return
 
         await save_goal(message.from_user.id, "month", text)
-        clear_user_action(message.from_user.id)
-        await message.answer(
-            f"🎯 Цель на месяц сохранена:\n{text}",
-            reply_markup=get_main_keyboard()
-        )
+        await send_goals_menu(message, f"🎯 Цель на месяц сохранена:\n{text}")
         return
 
     if action == "add_goal_year":
@@ -666,11 +887,7 @@ async def process_user_action(message: types.Message):
             return
 
         await save_goal(message.from_user.id, "year", text)
-        clear_user_action(message.from_user.id)
-        await message.answer(
-            f"🎯 Цель на год сохранена:\n{text}",
-            reply_markup=get_main_keyboard()
-        )
+        await send_goals_menu(message, f"🎯 Цель на год сохранена:\n{text}")
         return
 
     if action == "add_today_task":
